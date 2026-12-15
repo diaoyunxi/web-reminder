@@ -67,26 +67,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // No return true needed for synchronous sendResponse paths
 });
 
+// stats 的 read-modify-write 必须串行化：Service Worker 的事件循环里，两条
+// 并发消息会各自 await 到同一份旧值，先后写回后丢掉一次增量。
+let statsQueue = Promise.resolve();
+
+function updateStats() {
+  statsQueue = statsQueue.catch(() => {}).then(async () => {
+    try {
+      const stored = await chrome.storage.local.get('stats');
+      if (stored.stats) {
+        stats = { ...stats, ...stored.stats };
+      }
+    } catch (e) { console.debug("Failed to load stats:", e); }
+    stats.totalChanges++;
+    stats.lastChangeTime = new Date().toISOString();
+    await chrome.storage.local.set({ stats });
+    // Broadcast stats update to popup
+    chrome.runtime.sendMessage({ type: 'STATS_UPDATED', stats }).catch(() => {});
+    return stats;
+  });
+  return statsQueue;
+}
+
+// 通知里携带的 url 会写入 storage.local，并在点击时交给 chrome.tabs.create。
+// 消息中的 url 不一定来自真实标签页，必须限定为 http/https。
+function isSafeTabUrl(url) {
+  if (!url) return false;
+  try {
+    return ['http:', 'https:'].includes(new URL(url).protocol);
+  } catch (e) {
+    return false;
+  }
+}
+
 async function handleUIChange(notificationData, sender) {
   if (!notificationSettings.enabled) {
     console.debug('Notifications disabled');
     return;
   }
 
-  // Update stats atomically: read latest from storage, increment, write back
-  // This prevents stale in-memory values from overwriting concurrent updates
-  try {
-    const stored = await chrome.storage.local.get('stats');
-    if (stored.stats) {
-      stats = { ...stats, ...stored.stats };
-    }
-  } catch (e) { console.debug("Failed to load stats:", e); }
-  stats.totalChanges++;
-  stats.lastChangeTime = new Date().toISOString();
-  chrome.storage.local.set({ stats });
-  
-  // Broadcast stats update to popup
-  chrome.runtime.sendMessage({ type: 'STATS_UPDATED', stats }).catch(() => {});
+  await updateStats();
 
   const title = notificationData.title || 'UI Change Detected';
   const message = notificationData.message || 'A change has been detected on the page.';
@@ -161,11 +181,11 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
       }
     } catch (error) {
       console.error('Failed to activate tab:', error);
-      if (url) {
+      if (isSafeTabUrl(url)) {
         chrome.tabs.create({ url: url });
       }
     }
-  } else if (url) {
+  } else if (isSafeTabUrl(url)) {
     chrome.tabs.create({ url: url });
   }
   
