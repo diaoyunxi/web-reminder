@@ -15,15 +15,21 @@ let stats = {
   lastChangeTime: null
 };
 
-// Load settings from storage on startup
-chrome.storage.local.get(['notificationSettings', 'stats'], (result) => {
-  if (result.notificationSettings) {
-    notificationSettings = { ...notificationSettings, ...result.notificationSettings };
-  }
-  if (result.stats) {
-    stats = { ...stats, ...result.stats };
-  }
-  console.debug('UI Change Detector: Settings loaded', notificationSettings);
+// Load settings from storage on worker startup.
+// Service Worker 被事件唤醒时会重新执行本文件；storage 读取是异步的，
+// 若不等待它完成就处理消息，会使用上面那份默认值（enabled: true），
+// 即使用户已关闭通知也会发出一条。
+const settingsReady = new Promise((resolve) => {
+  chrome.storage.local.get(['notificationSettings', 'stats'], (result) => {
+    if (result.notificationSettings) {
+      notificationSettings = { ...notificationSettings, ...result.notificationSettings };
+    }
+    if (result.stats) {
+      stats = { ...stats, ...result.stats };
+    }
+    console.debug('UI Change Detector: Settings loaded', notificationSettings);
+    resolve();
+  });
 });
 
 // Listen for storage changes (e.g., from popup)
@@ -61,8 +67,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     return true; // Keep message channel open for async response
   } else if (message.type === 'GET_STATS') {
-    // Return current stats to popup
-    sendResponse({ stats });
+    // Return current stats to popup (after the startup read completes)
+    settingsReady.then(() => sendResponse({ stats }));
+    return true;
   }
   // No return true needed for synchronous sendResponse paths
 });
@@ -89,6 +96,25 @@ function updateStats() {
   return statsQueue;
 }
 
+// notificationTabs 与 stats 一样是 read-modify-write：多条通知并发时，
+// 两次调用会读到同一份旧 map，后写回的覆盖先写回的，导致点击其中一条
+// 通知时找不到对应 tab 信息。用队列串行化。
+let notifMapQueue = Promise.resolve();
+
+function storeNotificationTab(notificationId, tabId, url) {
+  notifMapQueue = notifMapQueue.catch(() => {}).then(async () => {
+    const notifMap = (await chrome.storage.local.get('notificationTabs')).notificationTabs || {};
+    notifMap[notificationId] = { tabId: tabId || null, url: url || null };
+    // 限制存储条目数，防止无限增长（保留最近 20 条）
+    const keys = Object.keys(notifMap);
+    if (keys.length > 20) {
+      keys.slice(0, keys.length - 20).forEach(k => delete notifMap[k]);
+    }
+    await chrome.storage.local.set({ notificationTabs: notifMap });
+  });
+  return notifMapQueue;
+}
+
 // 通知里携带的 url 会写入 storage.local，并在点击时交给 chrome.tabs.create。
 // 消息中的 url 不一定来自真实标签页，必须限定为 http/https。
 function isSafeTabUrl(url) {
@@ -101,6 +127,7 @@ function isSafeTabUrl(url) {
 }
 
 async function handleUIChange(notificationData, sender) {
+  await settingsReady;
   if (!notificationSettings.enabled) {
     console.debug('Notifications disabled');
     return;
@@ -129,14 +156,7 @@ async function handleUIChange(notificationData, sender) {
 
     // Store per-notification tab info for click handling (keyed by notificationId)
     if (tabId || url) {
-      const notifMap = (await chrome.storage.local.get('notificationTabs')).notificationTabs || {};
-      notifMap[notificationId] = { tabId: tabId || null, url: url || null };
-      // 限制存储条目数，防止无限增长（保留最近 20 条）
-      const keys = Object.keys(notifMap);
-      if (keys.length > 20) {
-        keys.slice(0, keys.length - 20).forEach(k => delete notifMap[k]);
-      }
-      await chrome.storage.local.set({ notificationTabs: notifMap });
+      await storeNotificationTab(notificationId, tabId, url);
     }
 
     console.debug('Notification sent:', notificationId);
@@ -146,6 +166,7 @@ async function handleUIChange(notificationData, sender) {
 }
 
 async function sendTestNotification() {
+  await settingsReady;
   const notificationOptions = {
     type: 'basic',
     iconUrl: 'icons/icon128.png',
