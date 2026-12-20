@@ -153,6 +153,25 @@ function storeNotificationTab(notificationId, tabId, url) {
   return notifMapQueue;
 }
 
+// 点击通知时的清理同样是 notificationTabs 的 read-modify-write：若与
+// storeNotificationTab 并发，点击读到的旧 map 被写回会抹掉另一条通知刚写入的
+// 映射条目，导致点击该通知时找不到 tab 信息。复用同一队列串行化。
+async function takeNotificationTab(notificationId) {
+  let entry = null;
+  const op = notifMapQueue.catch(() => {}).then(async () => {
+    const read = await withMapTimeout(chrome.storage.local.get('notificationTabs'));
+    const notifMap = (read && read.notificationTabs) || {};
+    entry = notifMap[notificationId] || null;
+    if (entry) {
+      delete notifMap[notificationId];
+      await withMapTimeout(chrome.storage.local.set({ notificationTabs: notifMap }));
+    }
+  });
+  notifMapQueue = op.catch((e) => { console.debug('takeNotificationTab failed:', e); });
+  await notifMapQueue;
+  return entry;
+}
+
 // 通知里携带的 url 会写入 storage.local，并在点击时交给 chrome.tabs.create。
 // 消息中的 url 不一定来自真实标签页，必须限定为 http/https。
 function isSafeTabUrl(url) {
@@ -220,13 +239,8 @@ async function sendTestNotification() {
 
 // Handle notification click - look up the specific tab for this notification
 chrome.notifications.onClicked.addListener(async (notificationId) => {
-  const data = await chrome.storage.local.get('notificationTabs');
-  const notifMap = data.notificationTabs || {};
-  const entry = notifMap[notificationId];
-
-  // 清理已点击的通知记录
-  delete notifMap[notificationId];
-  await chrome.storage.local.set({ notificationTabs: notifMap });
+  // 与映射写入共用队列，避免清理时覆盖并发写入的其它通知记录
+  const entry = await takeNotificationTab(notificationId);
 
   const tabId = entry && entry.tabId;
   const url = entry && entry.url;
