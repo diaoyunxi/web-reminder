@@ -79,6 +79,11 @@ function boot(store, { delayGet = 0, failStartupGet = false, stallMapGets = 0 } 
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+async function waitForNotifications(env, n) {
+  for (let i = 0; i < 100 && env.notifications.length < n; i++) await wait(5);
+  assert.ok(env.notifications.length >= n, "应在超时前创建出通知");
+}
+
 test("并发通知不会互相覆盖 notificationTabs 条目", async () => {
   const store = { notificationSettings: { enabled: true }, stats: { totalChanges: 0 } };
   const env = boot(store, { delayGet: 30 });
@@ -119,6 +124,35 @@ test("点击通知可找到 tab 并激活", async () => {
   assert.deepEqual(env.tabGets, [3], "tabs.get 必须用存储的 tabId");
   assert.deepEqual(env.tabUpdates, [3], "tabs.update 必须用存储的 tabId");
   assert.equal(store.notificationTabs[env.notifications[0].nid], undefined);
+});
+
+test("通知写入尚未落盘时点击不丢失映射", async () => {
+  const store = { notificationSettings: { enabled: true }, stats: { totalChanges: 0 } };
+  const env = boot(store, { delayGet: 40 });
+  env.change();
+  // 通知刚创建、storeNotificationTab 的 storage 读还在飞行中时点击 notif-1
+  await waitForNotifications(env, 1);
+  const clicked = env.L.onClicked("notif-1");
+  await clicked;
+  await wait(200);
+  assert.deepEqual(env.tabGets, [3], "点击必须拿到刚写入的 tabId");
+  assert.deepEqual(env.tabUpdates, [3], "点击必须激活对应 tab");
+  assert.equal(store.notificationTabs["notif-1"], undefined,
+    "点击后应清理该通知记录");
+});
+
+test("点击清理不会覆盖并发创建的新通知记录", async () => {
+  const store = { notificationSettings: { enabled: true }, stats: { totalChanges: 0 } };
+  const env = boot(store, { delayGet: 40 });
+  env.change();
+  env.change();
+  await waitForNotifications(env, 1);
+  const clicked = env.L.onClicked("notif-1");
+  await clicked;
+  await wait(200);
+  assert.equal(store.notificationTabs["notif-1"], undefined);
+  assert.ok(store.notificationTabs["notif-2"],
+    "点击清理不能用旧快照覆盖后一条通知的映射");
 });
 
 test("启动读取期间的新设置不会被旧快照回滚", async () => {

@@ -136,21 +136,40 @@ function withMapTimeout(promise) {
   ]);
 }
 
-function storeNotificationTab(notificationId, tabId, url) {
+// 所有 notificationTabs 的 read-modify-write 都排进同一条队列：通知写入与
+// 点击清理并发时，若各自读旧 map 再写回，会互相覆盖（点击找不到 tab 信息，
+// 或刚创建的通知记录被清掉）。mutator 在持队列期间修改 map，并可返回结果。
+function withNotificationMap(mutator) {
   const op = notifMapQueue.catch(() => {}).then(async () => {
     const read = await withMapTimeout(chrome.storage.local.get('notificationTabs'));
     const notifMap = (read && read.notificationTabs) || {};
+    const result = await mutator(notifMap);
+    await withMapTimeout(chrome.storage.local.set({ notificationTabs: notifMap }));
+    return result;
+  });
+  // 超时/失败只结束本次操作，队列链继续可用；不把失败的 promise 暴露为全局未处理拒绝
+  notifMapQueue = op.catch((e) => { console.debug('notificationTabs 操作失败:', e); });
+  return notifMapQueue;
+}
+
+function storeNotificationTab(notificationId, tabId, url) {
+  return withNotificationMap(async (notifMap) => {
     notifMap[notificationId] = { tabId: tabId || null, url: url || null };
     // 限制存储条目数，防止无限增长（保留最近 20 条）
     const keys = Object.keys(notifMap);
     if (keys.length > 20) {
       keys.slice(0, keys.length - 20).forEach(k => delete notifMap[k]);
     }
-    await withMapTimeout(chrome.storage.local.set({ notificationTabs: notifMap }));
   });
-  // 超时/失败只结束本次操作，队列链继续可用；不把失败的 promise 暴露为全局未处理拒绝
-  notifMapQueue = op.catch((e) => { console.debug('storeNotificationTab failed:', e); });
-  return notifMapQueue;
+}
+
+// 点击时取出并删除该通知的记录，同样走队列，避免与并发写入互相覆盖
+function takeNotificationTab(notificationId) {
+  return withNotificationMap(async (notifMap) => {
+    const entry = notifMap[notificationId];
+    delete notifMap[notificationId];
+    return entry;
+  });
 }
 
 // 通知里携带的 url 会写入 storage.local，并在点击时交给 chrome.tabs.create。
@@ -220,13 +239,9 @@ async function sendTestNotification() {
 
 // Handle notification click - look up the specific tab for this notification
 chrome.notifications.onClicked.addListener(async (notificationId) => {
-  const data = await chrome.storage.local.get('notificationTabs');
-  const notifMap = data.notificationTabs || {};
-  const entry = notifMap[notificationId];
-
-  // 清理已点击的通知记录
-  delete notifMap[notificationId];
-  await chrome.storage.local.set({ notificationTabs: notifMap });
+  // 与 storeNotificationTab 共用队列：等排在同批通知写入之后再读 map，
+  // 否则点击先读到空快照，既找不到 tab，也会用旧快照写回覆盖新通知记录。
+  const entry = await takeNotificationTab(notificationId);
 
   const tabId = entry && entry.tabId;
   const url = entry && entry.url;
