@@ -27,8 +27,11 @@ function boot(store, { delayGet = 0, failStartupGet = false, stallMapGets = 0 } 
     storage: {
       local: {
         get(keys, cb) {
+          // 真实 chrome.storage.local.get 返回结构化克隆的副本，读到的对象与
+          // 存储里的不是同一份；mock 若直接给引用，read-modify-write 的覆盖
+          // 竞态会被掩盖（删除会就地生效）。
           const out = {};
-          for (const k of Array.isArray(keys) ? keys : [keys]) if (k in store) out[k] = store[k];
+          for (const k of Array.isArray(keys) ? keys : [keys]) if (k in store) out[k] = structuredClone(store[k]);
           if (typeof cb === "function") {
             if (failStartupGet) {
               chrome.runtime.lastError = { message: "read failed" };
@@ -46,7 +49,7 @@ function boot(store, { delayGet = 0, failStartupGet = false, stallMapGets = 0 } 
           }
           return Promise.resolve(out);
         },
-        set(obj, cb) { Object.assign(store, obj); if (cb) cb(); return Promise.resolve(); },
+        set(obj, cb) { Object.assign(store, structuredClone(obj)); if (cb) cb(); return Promise.resolve(); },
       },
       onChanged: { addListener: (f) => (L.onChanged = f) },
     },
@@ -149,6 +152,19 @@ test("启动读取失败时 settingsReady 仍会结束", async () => {
   env.change();
   await wait(60);
   assert.equal(env.notifications.length, 1, "失败后仍可用默认值处理消息");
+});
+
+test("点击通知清理不会覆盖并发写入的其它通知映射", async () => {
+  const store = { notificationSettings: { enabled: true }, stats: { totalChanges: 0 } };
+  const env = boot(store, { delayGet: 40 });
+  env.change();
+  env.change();
+  await wait(100); // 启动读取完成、两次映射写入已排队且正在等延迟读
+  await env.L.onClicked("notif-1");
+  await wait(200);
+  assert.equal(store.notificationTabs["notif-1"], undefined, "被点击的记录应清理");
+  assert.ok(store.notificationTabs["notif-2"], "并发写入的 notif-2 不能被清理操作覆盖");
+  assert.equal(store.notificationTabs["notif-2"].tabId, 3);
 });
 
 test("单个挂起的映射读不会阻塞后续映射写入", async () => {
