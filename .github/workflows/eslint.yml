@@ -19,3 +19,5 @@ jobs:
         run: npm init -y && npm install eslint@latest --save-dev
       - name: Run ESLint
         run: npx eslint . --ext .js --max-warnings 50 || true
+      - name: Regression tests
+        run: node --test tests/regression.test.mjs
