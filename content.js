@@ -186,10 +186,8 @@
     // Register cleanup on page unload
     window.addEventListener('beforeunload', cleanup);
 
-    // 扩展卸载时也清理资源，防止 Service Worker 挂起后残留
-    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onSuspend) {
-      chrome.runtime.onSuspend.addListener(cleanup);
-    }
+    // 注：chrome.runtime.onSuspend 只在扩展后台页 / Service Worker 中可用，
+    // content script 没有该事件；页面卸载由上面的 beforeunload 负责。
 
     // Capture initial snapshot
     lastSnapshot = generateSnapshot();
